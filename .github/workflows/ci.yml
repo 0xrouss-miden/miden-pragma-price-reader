@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches:
+    - main
+  pull_request:
+
+jobs:
+  verify:
+    name: Format, lint and build
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Rust
+      run: |
+        rustup update --no-self-update
+        rustc --version
+    - name: Check formatting
+      run: |
+        cargo fmt --all -- --check
+        cargo fmt --manifest-path contracts/price-reader/Cargo.toml -- --check
+    - name: Check all targets
+      run: cargo check -p integration --all-targets
+    - name: Run Clippy
+      run: cargo clippy -p integration --all-targets -- -D warnings
+    - name: Lint Rust price-reader component
+      working-directory: contracts/price-reader
+      run: cargo clippy -- -D warnings
