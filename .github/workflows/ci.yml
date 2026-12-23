@@ -8,23 +8,28 @@ on:
 
 jobs:
   verify:
-    name: Format, lint and build
+    name: Format, lint and test
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
 
     steps:
     - uses: actions/checkout@v4
-    - name: Install Rust
+    - name: Install host and contract toolchains
       run: |
-        rustup update --no-self-update
         rustc --version
+        (cd contracts/price-reader && rustc --version)
     - name: Check formatting
       run: |
         cargo fmt --all -- --check
-        cargo fmt --manifest-path contracts/price-reader/Cargo.toml -- --check
+        (cd contracts/price-reader && cargo fmt -- --check)
     - name: Check all targets
-      run: cargo check -p integration --all-targets
+      run: cargo check -p integration --all-targets --locked
     - name: Run Clippy
-      run: cargo clippy -p integration --all-targets -- -D warnings
+      run: cargo clippy -p integration --all-targets --locked -- -D warnings
     - name: Lint Rust price-reader component
       working-directory: contracts/price-reader
-      run: cargo clippy -- -D warnings
+      run: cargo clippy --locked -- -D warnings
+    - name: Run integration tests
+      run: cargo test --workspace --locked

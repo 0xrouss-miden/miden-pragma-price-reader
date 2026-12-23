@@ -1,23 +1,23 @@
 # Miden Price Reader with Pragma FPI
 
-This example deploys a public Price Reader account on Miden testnet, publishes a network note that
-reads the BTC/USD median from Pragma through Foreign Procedure Invocation (FPI), and stores the
-returned value in the Price Reader's state.
+This example uses Miden client 0.19.2 to deploy a public Price Reader on testnet. A network note
+reads the BTC/USD median from Pragma oracle v1 through Foreign Procedure Invocation (FPI) and
+stores it in the reader's state.
 
-The project has three small parts:
+The project has three parts.
 
-- a Rust Price Reader account component with one `StorageValue<Word>`;
-- a MASM network-note script that calls Pragma and then updates the Price Reader;
-- a Rust runner that builds, deploys, publishes, waits for execution, and verifies the stored price.
+- a Rust Price Reader account component with one `StorageValue<Word>`
+- a MASM network-note script that calls Pragma and then updates the Price Reader
+- a Rust runner that deploys the reader, publishes the note and verifies the stored price.
 
 ## Flow
 
 ```text
 Local program
   |
-  +-- Compile the Rust Price Reader
+  +-- Load the compiled Rust Price Reader
   |
-  +-- Insert Pragma ID + get_median + BTC/USD into the note
+  +-- Insert the Pragma account ID, get_median root and BTC/USD key into the note
   |
   +-- Compile the note
   |
@@ -25,10 +25,10 @@ Local program
   |
   +-- Allow the note script
   |
-  +-- Deploy the Price Reader
+  +-- Fund and deploy the Price Reader
           |
           v
-Create sender account
+Create and fund the sender account
           |
           v
 Publish the note targeting the Price Reader
@@ -42,7 +42,7 @@ The note executes on the Price Reader
           |
           +-- Receive median_price
           |
-          +-- Check is_tracked == 1
+          +-- Check for a fresh, non-zero BTC/USD price
           |
           +-- call.set_price
                      |
@@ -51,56 +51,42 @@ The note executes on the Price Reader
         price: 0 --> median_price
 ```
 
-The accounts and note change as follows:
-
-| Object               | State before                | State after                           |
-| -------------------- | --------------------------- | ------------------------------------- |
-| Sender account       | Nonce `n`, no output note   | Nonce `n + 1`, network note published |
-| Network note         | Does not exist              | Committed, then consumed/nullified    |
-| Price-reader account | `price = 0`, nonce `r`      | `price = median_price`, nonce `r + 1` |
-| Pragma Oracle        | Publisher registry and code | Unchanged; read through FPI           |
-| Pragma Publishers    | BTC/USD entries             | Unchanged; read through nested FPI    |
-
-Foreign public-account state is loaded during FPI execution. The sender only publishes the targeted
-note; it does not supply the Oracle or Publisher state.
+The network transaction builder loads the public Pragma oracle and publisher state during FPI
+execution.
 
 ## How it works
 
 ### 1. Compile the note
 
-First, `cargo miden build` compiles `contracts/price-reader` from Rust/Wasm into a Miden `.masp`
-package. The component declares one typed `StorageValue<Word>` and exposes only `set_price`. Its
-generated WIT export is linked into the MASM note.
+Cargo runs `integration/build.rs` to compile `contracts/price-reader` into a Miden `.masp` package.
+The runner embeds that package and links its WIT export `set-price` into the MASM note as
+`set_price`. The component stores the price in one `StorageValue<Word>`.
 
-The integration then renders `masm/notes/pragma_price_note.masm` with:
+The integration renders `masm/notes/pragma_price_note.masm` with the Pragma oracle account ID,
+the deployed `get_median` MAST root, and the Poseidon2 hash of `BTC/USD`.
 
-- the Pragma Oracle account ID;
-- the deployed MAST root of `get_median`;
-- the BTC/USD pair (`1:0`);
-- an amount of zero.
-
-The complete note is compiled first because its exact `NoteScriptRoot` must be known before the
+The complete note is compiled first because its `NoteScriptRoot` must be known before the
 network account is created.
 
 ### 2. Build and deploy the network account
 
-The target account combines:
+The target account combines these components.
 
-- the compiled Rust `price-reader` component, whose generated metadata defines and initializes the
-  `price_reader::price_reader::price` storage slot;
-- `AuthNetworkAccount`, configured with the exact note root in its allowed-note set;
-- public account visibility, so the NTB can load its state.
+- The compiled Rust component defines the `price_reader::price_reader::price` slot.
+- `AuthNetworkAccount` allows the price note and the standard funding note script. Its fee policy
+  charges zero per-note surcharges and pays transaction fees from the account's vault.
+
+The runner requests a public P2ID note from the testnet faucet. It checks that the note contains
+the requested amount of the chain's fee asset before consuming it to deploy and fund the account.
 
 ### 3. Publish the network note
 
-The note is public and includes:
+The public note carries both of these routing values.
 
-- `NoteTag::with_account_target(price_reader_id)`;
+- `NoteTag::with_account_target(price_reader_id)`
 - `NetworkAccountTarget(price_reader_id, NoteExecutionHint::Always)`.
 
-Network-note creation does not attach a `ForeignAccount` list. The public Oracle and Publishers are
-resolved during FPI execution. The sender publishes the note but does not construct the later
-consuming network transaction.
+The sender consumes its own faucet note in the transaction that publishes the price note.
 
 ### 4. Execute the note and query Pragma
 
@@ -110,81 +96,85 @@ calculate the median.
 
 ### 5. Verify two independent results
 
-The runner waits for:
+The runner waits for both outcomes.
 
-1. the network note to reach `NullifierCommitted`;
-2. the price-reader storage to change from zero to a non-zero median.
+1. The network note reaches `NullifierCommitted`.
+2. The price-reader storage contains a non-zero median.
 
 These are polled separately because the NTB status can become visible before the local client has
 synchronized the updated account state.
 
 ## Pragma `get_median` FPI call
 
-The relevant Miden terminology is:
-
-- **FPI**: the mechanism used to invoke a procedure belonging to another account;
-- **procedure interface**: the logical inputs and outputs of `get_median`;
-- **FPI calling convention**: the account ID, procedure root and input-frame arrangement;
-- **stack contract**: the exact order of felts before and after execution;
-- **WIT interface**: the typed interface generated for the Rust price-reader component. The note
-  imports its generated `set-price` export; the Pragma Oracle call itself still uses the direct FPI
-  calling convention below.
-
-Immediately before `execute_foreign_procedure`, the stack contract is:
+Immediately before `execute_foreign_procedure`, the top of the stack contains the account ID,
+procedure root, and 16-felt input frame.
 
 ```text
-[account_id_suffix, account_id_prefix, procedure_root(4), foreign_inputs(16), ...]
+[account_id_suffix, account_id_prefix, procedure_root(4), pair_key(4), pad(12), ...]
 ```
 
-The MASM note constructs it with:
-
 ```masm
-padw padw padw
-push.0.{amount}.{pair_suffix}.{pair_prefix}
+padw padw padw push.{pair_key}
 push.{get_median_root}
 push.{oracle_prefix}.{oracle_suffix}
 exec.tx::execute_foreign_procedure
 ```
 
-The logical procedure inputs are:
-
-| Position | Meaning            | BTC/USD value |
-| -------- | ------------------ | ------------- |
-| 0        | Pair/faucet prefix | `1`           |
-| 1        | Pair/faucet suffix | `0`           |
-| 2        | Amount             | `0`           |
-| 3        | Reserved zero      | `0`           |
-
-The returned stack begins with:
+The returned stack gives the number of publishers whose prices met the oracle's freshness window,
+the median, its decimal scale, and the newest update timestamp.
 
 ```text
-[is_tracked, median_price, amount, 0, ...]
+[num_publishers, median_price, decimals, last_updated, ...]
 ```
 
-The note asserts `is_tracked == 1` and passes `[median_price, 0, 0, 0]` to the Rust component's
-`set_price(Word)` procedure, which writes that word through `StorageValue<Word>`. The generated
-MASM-facing export is named `set-price` because WIT uses kebab-case procedure names.
+The note requires at least one fresh publisher, a non-zero median, and eight decimal places.
+It calls the Rust component's `set_price` export to write `[median_price, 0, 0, 0]` through
+`StorageValue<Word>`.
 
 ## Testnet configuration
 
-These values identify one deployed version of Pragma; they are not permanent parts of the
-procedure interface:
+`integration/src/config.rs` pins the Pragma v1 account `0xf86fe46c20e578513374651ecd6d0f`, the
+deployed `get_median` root and the published BTC/USD key. The runner checks the procedure root
+against the live account before requesting faucet funds.
 
-| Value                  | Default                                                              |
-| ---------------------- | -------------------------------------------------------------------- |
-| Oracle ID              | `0x7ad4aa02b1816c117e32853e210c28`                                   |
-| `get_median` MAST root | `0xaa3a12d4e9de2dad37c50dba93809b9c17226d512e642d3d620c77088a85da71` |
-| Pair                   | BTC/USD (`1:0`)                                                      |
+## Build and test
 
-If Pragma changes or redeploys its Oracle code, verify both the account ID and the procedure root.
+Use rustup and run the commands below from the repository root. The host and the Rust contract
+have separate `rust-toolchain.toml` files and lockfiles. Rustup installs the pinned toolchains on
+first use. Cargo builds `cargo-miden` automatically.
 
-## Run
+| Target | Rust toolchain | Miden crates |
+| --- | --- | --- |
+| Host | `nightly-2026-10-09` | `miden-client` and `miden-client-sqlite-store` 0.19.2, protocol 0.19.0 |
+| Contract | `nightly-2026-09-01` with `rust-src` and `wasm32-wasip2` | `miden` 0.15.0, `cargo-miden` 0.11.0 |
+
+Run the contract tests from the workspace root. The contract uses Miden VM intrinsics, so the
+integration tests execute the compiled `.masp` on a 0.19 mock chain with fees enabled. They deploy
+the reader with a funding note, call a simulated Pragma account through FPI and check the stored
+word after the block commits. They also check that the note rejects missing publishers, a zero
+price and an unexpected decimal scale.
 
 ```bash
-cargo run -p integration --bin pragma_network_note
+cargo test --workspace --locked
 ```
 
-A successful run ends with:
+The optional read-only test syncs past the testnet validator quorum change, reopens a temporary
+SQLite store, syncs again and checks the deployed Pragma procedure. It uses no wallet or funds.
+
+```bash
+cargo test --locked -p integration --bin pragma_network_note -- --ignored --nocapture
+```
+
+## Run on testnet
+
+```bash
+cargo run --locked -p integration --bin pragma_network_note
+```
+
+The runner requests 1 testnet USDCx for each new account and stores its database and keys under
+`pragma-fpi-data/v0.19/`, leaving older stores and keys untouched. It uses Miden's testnet prover
+for deployment and publication. On success it reports the raw BTC/USD price with eight decimal
+places implied.
 
 ```text
 NTB status=NullifierCommitted attempts=0 block=None error=-
@@ -200,20 +190,17 @@ Success: NTB executed nested FPI; raw BTC/USD price = <non-zero value>
 | `contracts/price-reader/miden-project.toml`  | Declares the account-component namespace and supported account type.                                    |
 | `masm/notes/pragma_price_note.masm`          | Constructs the explicit FPI call and persists its result.                                               |
 | `integration/src/config.rs`                  | Deployment-specific Oracle ID/root and pair parameters.                                                 |
-| `integration/src/pragma_fpi.rs`              | Builds/loads the Rust package, compiles MASM and constructs the account, allowlist and note attachment. |
-| `integration/src/bin/pragma_network_note.rs` | Deploys, submits, polls NTB status and verifies storage.                                                |
+| `integration/build.rs`                       | Builds the Rust account package with the contract toolchain.                                            |
+| `integration/src/pragma_fpi.rs`              | Loads the package, compiles MASM and constructs the account, allowlist and note attachment.              |
+| `integration/tests/price_reader.rs`          | Tests the compiled contract and network note on a local mock chain.                                     |
+| `integration/src/bin/pragma_network_note.rs` | Funds the accounts, deploys the reader, publishes the note and verifies storage.                         |
 
 The MASM note and Rust component are purpose-built for this example.
 
 ## References
 
-- [Miden Oracle reader, pinned commit](https://github.com/0xMiden/miden-tutorials/blob/7c7ea4f00526ab4af71c395cb7ac61cf7eb3dd0f/masm/accounts/oracle_reader.masm): explicit FPI calling convention, Oracle ID/root and BTC/USD input.
-- [Miden network-FPI test, rust-sdk v0.15.5](https://github.com/0xMiden/rust-sdk/blob/v0.15.5/bin/integration-tests/src/tests/network_fpi.rs): network account, allowed note root and public targeted note pattern.
-- [Miden network-transaction helpers, rust-sdk v0.15.5](https://github.com/0xMiden/rust-sdk/blob/v0.15.5/bin/integration-tests/src/tests/network_transaction.rs): note construction and `NetworkAccountTarget` attachment.
-- [Pragma Miden at pinned commit](https://github.com/astraly-labs/pragma-miden/tree/acd2a4e99720e95b5ed30994fc4f725539526b3a): deployed Oracle and nested Publisher behavior.
-- [Pragma Oracle MASM](https://github.com/astraly-labs/pragma-miden/blob/acd2a4e99720e95b5ed30994fc4f725539526b3a/crates/accounts/src/oracle/oracle.masm): `get_median` procedure interface and Publisher iteration.
-- [Miden NTB data store, node v0.15.0](https://github.com/0xMiden/node/blob/v0.15.0/bin/ntx-builder/src/actor/execute.rs): lazy public foreign-account and witness loading.
-
-The runner uses `miden-client` and `miden-client-sqlite-store` `0.15.5`. The Price Reader uses the
-published Miden Rust SDK `0.13.1`, which is the compiler SDK line compatible with this Miden 0.15
-example. The two crates follow separate version lines, and no compiler Git commit is required.
+- [Pragma oracle v1 deployment](https://github.com/astraly-labs/pragma-miden/blob/a64f6339a58b9d10bb334e70c4f834e623ec3b51/README.md)
+- [Pragma oracle v1 return values and pair keys](https://github.com/astraly-labs/pragma-miden/blob/a64f6339a58b9d10bb334e70c4f834e623ec3b51/docs/oracle-v1-consumer.md)
+- [Miden network FPI example in Rust SDK 0.19.2](https://github.com/0xMiden/rust-sdk/blob/v0.19.2/bin/integration-tests/src/tests/network_fpi.rs)
+- [Miden testnet faucet API](https://github.com/0xMiden/faucet/blob/main/docs/src/rest-api.md)
+- [Miden 0.19 host and contract compiler compatibility](https://docs.miden.xyz/builder/migration/rust-sdk-compiler)

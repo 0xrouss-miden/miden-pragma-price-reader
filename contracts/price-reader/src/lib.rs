@@ -1,5 +1,5 @@
 #![no_std]
-#![feature(alloc_error_handler)]
+#![cfg_attr(not(test), feature(alloc_error_handler))]
 
 //! Minimal account component that persists the price returned by the Pragma note.
 
@@ -17,6 +17,7 @@ struct PriceReaderStorage {
 #[component]
 trait PriceReader {
     /// Persists the result word that the note obtained from Pragma.
+    #[account_procedure]
     fn set_price(&mut self, price: Word);
 }
 

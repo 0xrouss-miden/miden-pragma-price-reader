@@ -1,18 +1,17 @@
 use miden::protocol::tx
 # This procedure belongs to the active Price Reader account; calling it is not another FPI call.
-use ::"miden:price-reader/price-reader@0.1.0"::"set-price" -> set_price
+use {"set-price" as set_price} from ::"miden:price-reader/price-reader@0.1.0"
 use miden::core::sys
 
 #! This template is rendered by Rust. Its placeholders select the deployed Pragma account,
-#! the get_median procedure and the pair arguments before the note is compiled.
+#! the get_median procedure and the BTC/USD key before the note is compiled.
 #!
-#! get_median inputs:  [pair_prefix, pair_suffix, amount, 0, pad(12)]
-#! get_median outputs: [is_tracked, median_price, amount, pad(13)]
+#! get_median inputs:  [PAIR_KEY(4), pad(12)]
+#! get_median outputs: [num_publishers, median_price, decimals, last_updated, pad(12)]
 @note_script
 pub proc main
     # Build the 16-felt input frame required by Pragma's get_median procedure.
-    padw padw padw
-    push.0.{amount}.{pair_suffix}.{pair_prefix}
+    padw padw padw push.{pair_key}
 
     # The procedure root selects get_median; the account ID selects the foreign Pragma account.
     # FPI uses these stack values directly, so the note carries no ForeignAccount list.
@@ -20,11 +19,12 @@ pub proc main
     push.{oracle_prefix}.{oracle_suffix}
     exec.tx::execute_foreign_procedure
 
-    # The first returned felt is a flag. Stop unless Pragma returned the pair as tracked.
-    push.1 assert_eq.err="Pragma pair is not tracked or has no fresh publisher value"
+    neq.0 assert.err="Pragma returned no fresh publisher prices"
+    dup.1 eq.8 assert.err="Unexpected BTC/USD decimal scale"
+    dup.0 neq.0 assert.err="Pragma returned a zero BTC/USD price"
 
-    # The remaining stack starts with [median_price, amount=0, 0, 0]. Persist that word in the
-    # active Price Reader account through its Rust component.
+    # Drop decimals and last_updated, leaving [median_price, 0, 0, 0, ...].
+    movdn.2 drop drop
     call.set_price
 
     # Remove temporary stack values before the note finishes.

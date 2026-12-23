@@ -5,6 +5,7 @@ version = "0.1.0"
 [lib]
 kind = "account-component"
 namespace = "miden:price-reader/price-reader@0.1.0"
+path = "src/lib.rs"
 
 [dependencies]
 miden-core = "*"

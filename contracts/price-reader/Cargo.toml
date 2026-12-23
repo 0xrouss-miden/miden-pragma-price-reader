@@ -10,7 +10,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-miden = "=0.13.1"
+miden = "=0.15.0"
 
 [package.metadata.component]
 package = "miden:price-reader"
