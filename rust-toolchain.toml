@@ -1,5 +1,4 @@
 [toolchain]
-channel = "nightly-2026-04-30"
-components = ["rustfmt", "rust-src", "clippy"]
-targets = ["wasm32-wasip2"]
+channel = "nightly-2026-10-09"
+components = ["rustfmt", "clippy"]
 profile = "minimal"
