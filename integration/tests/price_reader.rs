@@ -1,49 +1,36 @@
-use std::sync::Arc;
-
 use anyhow::{Context, Result};
-use integration::config::{PragmaCallConfig, TESTNET_GET_MEDIAN_ROOT, TESTNET_PRAGMA_ORACLE_ID};
-use integration::pragma_fpi::{
-    build_network_note, build_network_price_reader, compile_note, load_price_reader_package,
-    price_slot_name, render_pragma_note,
+use integration::{
+    build_network_note, build_price_reader, compile_note, format_btc_usd, load_price_reader,
+    read_price_word, PragmaOracle,
 };
 use miden_client::{
     account::component::AccountComponent,
-    assembly::{CodeBuilder, DefaultSourceManager},
+    assembly::CodeBuilder,
     asset::FungibleAsset,
-    crypto::Poseidon2,
     note::{NetworkAccountTarget, NoteExecutionHint, NoteTag, NoteType},
     transaction::TransactionExecutorError,
-    Word,
 };
 use miden_protocol::{
     account::component::AccountComponentMetadata, errors::MasmError, transaction::RawOutputNote,
 };
 use miden_testing::{Auth, MockChain, MockTransaction};
 
-#[test]
-fn testnet_note_uses_the_btc_usd_key() -> Result<()> {
-    let call = PragmaCallConfig::new(TESTNET_PRAGMA_ORACLE_ID, TESTNET_GET_MEDIAN_ROOT)?;
-    assert_eq!(call.pair_key, Poseidon2::hash(b"BTC/USD"));
-    let package = load_price_reader_package()?;
-    compile_note(
-        Arc::new(DefaultSourceManager::default()),
-        &render_pragma_note(&call),
-        &package,
-    )?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn network_note_persists_only_the_median() -> Result<()> {
-    let (mut chain, transaction) = prepare_price_note(3, 6_500_012_345_678, 8).await?;
+    let median = 6_500_012_345_678;
+    let (mut chain, transaction) = prepare_price_note(3, median, 8).await?;
     let reader_id = transaction.account().id();
+    let before = read_price_word(chain.committed_account(reader_id)?)?;
+    assert_eq!(before, [0; 4]);
+
     let update = transaction.execute().await?;
     chain.add_pending_executed_transaction(&update)?;
     chain.prove_next_block()?;
 
-    let reader = chain.committed_account(reader_id)?;
-    let stored = reader.storage().get_item(&price_slot_name()?)?;
-    assert_eq!(stored, Word::try_from([6_500_012_345_678_u64, 0, 0, 0])?);
+    let after = read_price_word(chain.committed_account(reader_id)?)?;
+    assert_eq!(after, [median, 0, 0, 0]);
+    println!("price slot  {before:?} -> {after:?}");
+    println!("BTC/USD     {}", format_btc_usd(after[0]));
     Ok(())
 }
 
@@ -70,6 +57,21 @@ async fn network_note_rejects_invalid_oracle_responses() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn testnet_note_compiles() -> Result<()> {
+    compile_note(
+        CodeBuilder::new(),
+        &PragmaOracle::testnet()?,
+        &load_price_reader()?,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn btc_usd_has_eight_decimal_places() {
+    assert_eq!(format_btc_usd(6_500_000_000_001), "65000.00000001");
+}
+
 async fn prepare_price_note(
     publishers: u32,
     median: u64,
@@ -80,36 +82,39 @@ async fn prepare_price_note(
     let mut builder = MockChain::builder()
         .fee_faucet_id(fee_faucet)
         .verification_base_fee(500);
-    let source_manager = Arc::new(DefaultSourceManager::default());
+    let compiler = CodeBuilder::new();
+    let source_manager = compiler.source_manager();
 
-    // Check the FPI input word and return Pragma's four fields in a 16-felt frame.
+    // Check the key against Pragma's published BTC/USD value, then return a fixed quote.
+    let btc_usd_key = "0xd189b4e9c38c367ba926ddb0044b781ca8fff18dcc10a0c75ff5600a1eb4d0eb";
     let code = format!(
         r#"
         @account_procedure
         pub proc get_median
-            push.{} assert_eqw.err="expected the BTC/USD key"
+            push.{btc_usd_key} assert_eqw.err="expected the BTC/USD key"
             push.1730000000.{decimals}.{median}.{publishers} swapw dropw
         end
-        "#,
-        Poseidon2::hash(b"BTC/USD")
+        "#
     );
     let oracle = AccountComponent::new(
-        CodeBuilder::with_source_manager(source_manager.clone())
+        compiler
+            .clone()
             .compile_component_code("test::oracle", code)?,
         vec![],
         AccountComponentMetadata::new("test::oracle"),
     )?;
-    let root = oracle
+    let get_median_root = oracle
         .get_procedure_root_by_path("test::oracle::get_median")
         .context("missing get_median")?;
     let oracle = builder.add_existing_account_from_components(Auth::IncrNonce, [oracle])?;
-    let call = PragmaCallConfig::new(&oracle.id().to_hex(), &root.to_string())?;
-    let package = load_price_reader_package()?;
-    let script = compile_note(source_manager.clone(), &render_pragma_note(&call), &package)?;
-    let reader = build_network_price_reader(&mut rng, &script, package, fee_faucet)?;
+    let oracle = PragmaOracle {
+        id: oracle.id(),
+        get_median_root: get_median_root.into(),
+    };
+    let package = load_price_reader()?;
+    let script = compile_note(compiler, &oracle, &package)?;
+    let reader = build_price_reader(&mut rng, &script, package, fee_faucet)?;
     let reader_id = reader.id();
-    let slot = price_slot_name()?;
-    assert_eq!(reader.storage().get_item(&slot)?, Word::default());
 
     let sender = builder.add_existing_wallet(Auth::IncrNonce)?;
     let funding = builder.add_p2id_note(
@@ -142,7 +147,8 @@ async fn prepare_price_note(
     let transaction = chain
         .build_transaction(reader_id)
         .authenticated_input_note(note_id)
-        .foreign_accounts([chain.get_foreign_account_inputs(oracle.id())?])
+        // On testnet the network fetches this public account when FPI runs.
+        .foreign_accounts([chain.get_foreign_account_inputs(oracle.id)?])
         .with_source_manager(source_manager)
         .build()?;
     Ok((chain, transaction))

@@ -1,32 +1,26 @@
-use miden::protocol::tx
-# This procedure belongs to the active Price Reader account; calling it is not another FPI call.
-use {"set-price" as set_price} from ::"miden:price-reader/price-reader@0.1.0"
 use miden::core::sys
+use miden::protocol::tx
+use {"set-price" as set_price} from ::"miden:price-reader/price-reader@0.1.0"
 
-#! This template is rendered by Rust. Its placeholders select the deployed Pragma account,
-#! the get_median procedure and the BTC/USD key before the note is compiled.
-#!
-#! get_median inputs:  [PAIR_KEY(4), pad(12)]
-#! get_median outputs: [num_publishers, median_price, decimals, last_updated, pad(12)]
 @note_script
 pub proc main
-    # Build the 16-felt input frame required by Pragma's get_median procedure.
+    # Pragma takes 16 field elements. The BTC/USD key occupies the first four.
     padw padw padw push.{pair_key}
-
-    # The procedure root selects get_median; the account ID selects the foreign Pragma account.
-    # FPI uses these stack values directly, so the note carries no ForeignAccount list.
     push.{get_median_root}
     push.{oracle_prefix}.{oracle_suffix}
+
+    # Read from Pragma. Stack top first: [suffix, prefix, root(4), key(4), padding(12)].
     exec.tx::execute_foreign_procedure
 
+    # Pragma returns [fresh_publishers, median, decimals, last_updated, padding(12)].
     neq.0 assert.err="Pragma returned no fresh publisher prices"
     dup.1 eq.8 assert.err="Unexpected BTC/USD decimal scale"
     dup.0 neq.0 assert.err="Pragma returned a zero BTC/USD price"
 
-    # Drop decimals and last_updated, leaving [median_price, 0, 0, 0, ...].
+    # [median, decimals, last_updated, ...] -> [median, 0, 0, 0, ...]
     movdn.2 drop drop
-    call.set_price
 
-    # Remove temporary stack values before the note finishes.
+    # Write through the active reader's Rust setter.
+    call.set_price
     exec.sys::truncate_stack
 end
